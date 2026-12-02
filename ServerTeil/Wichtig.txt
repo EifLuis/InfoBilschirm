@@ -1,0 +1,2 @@
+http://<IP-VON-PC-1>:8080/admin
+schule123 andern

@@ -1,0 +1,2 @@
+Ip des echten
+bash setup-client.sh http://192.168.1.50:8080

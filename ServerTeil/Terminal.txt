@@ -1,0 +1,7 @@
+mkdir -p ~/infobildschirm-server/templates
+cd ~/infobildschirm-Server
+
+Letzter Schritt
+
+cd ~/infobildschirm-server
+docker compose up -d --build
