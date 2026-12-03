@@ -1,0 +1,4 @@
+cd ~/infodemo && .venv/bin/python app.py
+cd ~/infodemo && .venv/bin/python player.py --window
+cd ~/infodemo && .venv/bin/python player.py
+http://127.0.0.1:8080/admin

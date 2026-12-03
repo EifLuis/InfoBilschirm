@@ -1,0 +1,387 @@
+mkdir -p ~/infodemo/templates && cd ~/infodemo
+
+# Nur installieren, was fehlt (poppler für PDFs + chromium falls kein Chrome/Brave da ist)
+command -v pdftoppm >/dev/null || sudo pacman -S --needed --noconfirm poppler
+if ! command -v chromium >/dev/null && ! command -v google-chrome-stable >/dev/null && ! command -v brave >/dev/null; then
+  sudo pacman -S --needed --noconfirm chromium
+fi
+
+# Sauberes Python-venv (umgeht Arch-PEP-668-Fehler)
+python -m venv .venv
+.venv/bin/pip install -q flask requests websocket-client
+
+# 1) Server (app.py)
+cat << 'EOF' > app.py
+import json, os, subprocess, uuid
+from functools import wraps
+from pathlib import Path
+from flask import (
+    Flask, flash, jsonify, redirect, render_template,
+    render_template_string, request, send_from_directory, session, url_for
+)
+from werkzeug.utils import secure_filename
+
+app = Flask(__name__)
+app.secret_key = "schule-demo-secret"
+app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "schule123")
+
+DATA_DIR = Path(__file__).parent / "data"
+MEDIA_DIR = DATA_DIR / "media"
+PAGES_DIR = DATA_DIR / "pages"
+CONFIG_FILE = DATA_DIR / "config.json"
+for d in (DATA_DIR, MEDIA_DIR, PAGES_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "intro": {"enabled": False, "duration": 2, "filename": ""},
+    "vplan": {"enabled": True, "url": "", "duration": 20},
+    "events": {"enabled": True, "url": "", "duration": 15},
+    "news": [],
+}
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        save_config(json.loads(json.dumps(DEFAULT_CONFIG)))
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    merged = json.loads(json.dumps(DEFAULT_CONFIG))
+    merged["version"] = data.get("version", 1)
+    for k in ("intro", "vplan", "events"):
+        merged[k].update(data.get(k, {}))
+    merged["news"] = data.get("news", [])
+    return merged
+
+def save_config(cfg):
+    cfg["version"] = cfg.get("version", 0) + 1
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+def build_playlist(cfg):
+    items, v = [], cfg["version"]
+    i = cfg["intro"]
+    if i.get("enabled") and i.get("filename") and (MEDIA_DIR / i["filename"]).exists():
+        items.append({"type": "intro", "label": "Intro", "url": f"/view/intro?v={v}", "duration": int(i["duration"])})
+    for key, label in (("vplan", "Vertretungsplan"), ("events", "Veranstaltungen")):
+        s = cfg[key]
+        if s.get("enabled") and s.get("url", "").strip():
+            items.append({"type": "web", "label": label, "url": s["url"].strip(), "duration": int(s["duration"])})
+    for n in cfg.get("news", []):
+        if n.get("enabled"):
+            for idx, page in enumerate(n.get("pages", []), 1):
+                if (PAGES_DIR / page).exists():
+                    items.append({"type": "image", "label": f"{n['name']} (S.{idx})", "url": f"/view/image/{page}", "duration": int(n["duration"])})
+    return items
+
+def login_required(fn):
+    @wraps(fn)
+    def w(*a, **kw):
+        return fn(*a, **kw) if session.get("logged_in") else redirect(url_for("login"))
+    return w
+
+@app.route("/")
+def index():
+    return redirect(url_for("admin"))
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    err = None
+    if request.method == "POST":
+        if request.form.get("password") == ADMIN_PASSWORD:
+            session["logged_in"] = True
+            return redirect(url_for("admin"))
+        err = "Falsches Passwort."
+    return render_template_string("""<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Login</title><style>body{font-family:system-ui;background:#0f172a;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.b{background:#1e293b;padding:2rem;border-radius:12px;width:320px}input,button{width:100%;padding:.7rem;border-radius:8px;box-sizing:border-box;font-size:1rem}input{border:1px solid #334155;background:#0f172a;color:#fff;margin-bottom:1rem}button{border:0;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer}</style></head><body><form class="b" method="post"><h2 style="margin-top:0">Infobildschirm</h2>{% if err %}<p style="color:#fca5a5">{{err}}</p>{% endif %}<input type="password" name="password" placeholder="Passwort (schule123)" autofocus required><button>Anmelden</button></form></body></html>""", err=err)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+@app.route("/admin")
+@login_required
+def admin():
+    cfg = load_config()
+    return render_template("admin.html", cfg=cfg, playlist=build_playlist(cfg))
+
+@app.route("/admin/settings", methods=["POST"])
+@login_required
+def update_settings():
+    cfg = load_config()
+    cfg["intro"]["enabled"] = "intro_enabled" in request.form
+    cfg["intro"]["duration"] = max(1, int(request.form.get("intro_duration") or 2))
+    if request.form.get("delete_intro") == "1" and cfg["intro"].get("filename"):
+        (MEDIA_DIR / cfg["intro"]["filename"]).unlink(missing_ok=True)
+        cfg["intro"]["filename"] = ""
+        cfg["intro"]["enabled"] = False
+    vid = request.files.get("intro_file")
+    if vid and vid.filename:
+        ext = Path(secure_filename(vid.filename)).suffix.lower()
+        if ext in (".mp4", ".webm", ".ogg", ".mov"):
+            if cfg["intro"].get("filename"):
+                (MEDIA_DIR / cfg["intro"]["filename"]).unlink(missing_ok=True)
+            name = f"intro_{uuid.uuid4().hex[:8]}{ext}"
+            vid.save(MEDIA_DIR / name)
+            cfg["intro"]["filename"] = name
+            cfg["intro"]["enabled"] = True
+    cfg["vplan"]["enabled"] = "vplan_enabled" in request.form
+    cfg["vplan"]["url"] = request.form.get("vplan_url", "").strip()
+    cfg["vplan"]["duration"] = max(1, int(request.form.get("vplan_duration") or 20))
+    cfg["events"]["enabled"] = "events_enabled" in request.form
+    cfg["events"]["url"] = request.form.get("events_url", "").strip()
+    cfg["events"]["duration"] = max(1, int(request.form.get("events_duration") or 15))
+    save_config(cfg)
+    flash("Gespeichert – Bildschirme aktualisieren sich sofort.", "ok")
+    return redirect(url_for("admin"))
+
+@app.route("/admin/news/upload", methods=["POST"])
+@login_required
+def upload_news():
+    f = request.files.get("news_file")
+    dur = max(1, int(request.form.get("news_duration") or 10))
+    if not f or not f.filename:
+        return redirect(url_for("admin"))
+    orig = secure_filename(f.filename)
+    ext = Path(orig).suffix.lower()
+    iid = uuid.uuid4().hex[:10]
+    pages = []
+    if ext == ".pdf":
+        tmp = DATA_DIR / f"tmp_{iid}.pdf"
+        f.save(tmp)
+        try:
+            subprocess.run(["pdftoppm", "-png", "-r", "160", str(tmp), str(PAGES_DIR / iid)], check=True)
+            gen = sorted(PAGES_DIR.glob(f"{iid}-*.png"), key=lambda p: int(p.stem.rsplit("-", 1)[-1]))
+            pages = [p.name for p in gen]
+        finally:
+            tmp.unlink(missing_ok=True)
+    elif ext in (".png", ".jpg", ".jpeg", ".webp"):
+        target = f"{iid}-1{ext}"
+        f.save(PAGES_DIR / target)
+        pages = [target]
+    if pages:
+        cfg = load_config()
+        cfg["news"].append({"id": iid, "name": orig, "enabled": True, "duration": dur, "pages": pages})
+        save_config(cfg)
+        flash(f"'{orig}' ({len(pages)} Seite(n)) hinzugefügt.", "ok")
+    return redirect(url_for("admin"))
+
+@app.route("/admin/news/<iid>/update", methods=["POST"])
+@login_required
+def update_news(iid):
+    cfg = load_config()
+    for x in cfg["news"]:
+        if x["id"] == iid:
+            x["duration"] = max(1, int(request.form.get("duration") or 10))
+            x["enabled"] = "enabled" in request.form
+    save_config(cfg)
+    return redirect(url_for("admin"))
+
+@app.route("/admin/news/<iid>/move/<d>", methods=["POST"])
+@login_required
+def move_news(iid, d):
+    cfg = load_config()
+    n = cfg["news"]
+    i = next((k for k, x in enumerate(n) if x["id"] == iid), None)
+    if i is not None:
+        if d == "up" and i > 0:
+            n[i-1], n[i] = n[i], n[i-1]; save_config(cfg)
+        elif d == "down" and i < len(n)-1:
+            n[i+1], n[i] = n[i], n[i+1]; save_config(cfg)
+    return redirect(url_for("admin"))
+
+@app.route("/admin/news/<iid>/delete", methods=["POST"])
+@login_required
+def delete_news(iid):
+    cfg = load_config()
+    kept = []
+    for x in cfg["news"]:
+        if x["id"] == iid:
+            for p in x.get("pages", []):
+                (PAGES_DIR / p).unlink(missing_ok=True)
+        else:
+            kept.append(x)
+    cfg["news"] = kept
+    save_config(cfg)
+    return redirect(url_for("admin"))
+
+@app.route("/api/playlist")
+def api_playlist():
+    cfg = load_config()
+    return jsonify({"version": cfg["version"], "items": build_playlist(cfg)})
+
+@app.route("/view/intro")
+def view_intro():
+    fn = load_config()["intro"].get("filename", "")
+    return render_template_string("""<!DOCTYPE html><html><body style="margin:0;background:#000;overflow:hidden"><video src="/media/intro/{{fn}}" autoplay muted playsinline style="width:100vw;height:100vh;object-fit:contain"></video></body></html>""", fn=fn)
+
+@app.route("/view/image/<path:fn>")
+def view_image(fn):
+    return render_template_string("""<!DOCTYPE html><html><body style="margin:0;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;height:100vh"><img src="/media/pages/{{fn}}" style="max-width:100vw;max-height:100vh;width:100%;height:100%;object-fit:contain"></body></html>""", fn=fn)
+
+@app.route("/view/empty")
+def view_empty():
+    return """<!DOCTYPE html><html><body style="margin:0;height:100vh;background:#0f172a;color:#fff;font-family:system-ui;display:flex;flex-direction:column;align-items:center;justify-content:center"><h1>Infobildschirm bereit</h1><p>Admin-Panel öffnen: <b>http://127.0.0.1:8080/admin</b></p></body></html>"""
+
+@app.route("/media/intro/<path:fn>")
+def media_intro(fn): return send_from_directory(MEDIA_DIR, fn)
+
+@app.route("/media/pages/<path:fn>")
+def media_pages(fn): return send_from_directory(PAGES_DIR, fn)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080, threaded=True)
+EOF
+
+# 2) Admin-Oberfläche (templates/admin.html)
+cat << 'EOF' > templates/admin.html
+<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Infobildschirm</title>
+<style>
+  *{box-sizing:border-box}body{font-family:system-ui,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:1.2rem}
+  .w{max-width:900px;margin:0 auto}.c{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:1.1rem;margin-bottom:1rem}
+  .g{display:grid;grid-template-columns:1fr 120px;gap:.7rem;align-items:end}
+  label{display:block;font-size:.82rem;font-weight:600;color:#64748b;margin-bottom:.25rem}
+  input[type=url],input[type=number],input[type=file]{width:100%;padding:.55rem;border:1px solid #cbd5e1;border-radius:8px}
+  .btn{padding:.55rem 1rem;border:0;border-radius:8px;font-weight:600;cursor:pointer;background:#2563eb;color:#fff;text-decoration:none}
+  .btn-g{background:#e2e8f0;color:#0f172a}.btn-r{background:#fee2e2;color:#dc2626}
+  .pill{display:inline-block;background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;padding:.25rem .65rem;border-radius:99px;font-size:.85rem;font-weight:600;margin:.2rem}
+  .ok{background:#dcfce7;color:#166534;padding:.7rem;border-radius:8px;margin-bottom:1rem}
+  .ni{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;padding:.7rem;border:1px solid #e2e8f0;border-radius:8px;margin-top:.6rem;background:#f8fafc}
+  img{height:56px;border-radius:4px;border:1px solid #cbd5e1}
+</style></head><body><div class="w">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem"><h2 style="margin:0">Infobildschirm – Verwaltung</h2><a class="btn btn-g" href="/logout">Logout</a></div>
+  {% for _, m in get_flashed_messages(with_categories=true) %}<div class="ok">{{m}}</div>{% endfor %}
+  <div class="c"><strong>Aktive Schleife:</strong><div style="margin-top:.4rem">{% for i in playlist %}<span class="pill">{{i.label}} ({{i.duration}}s)</span>{% if not loop.last %}→{% endif %}{% else %}<i>Keine Inhalte aktiv</i>{% endfor %}</div></div>
+  <form method="post" action="/admin/settings" enctype="multipart/form-data">
+    <div class="c"><label><input type="checkbox" name="intro_enabled" {% if cfg.intro.enabled %}checked{% endif %}> <b>1. Intro (Video)</b></label>
+      <div class="g"><div><input type="file" name="intro_file" accept=".mp4,.webm,.mov">{% if cfg.intro.filename %}<small>Aktiv: {{cfg.intro.filename}} <label style="display:inline;color:#dc2626"><input type="checkbox" name="delete_intro" value="1"> löschen</label></small>{% endif %}</div><div><label>Sek.</label><input type="number" name="intro_duration" min="1" value="{{cfg.intro.duration}}"></div></div>
+    </div>
+    <div class="c"><label><input type="checkbox" name="vplan_enabled" {% if cfg.vplan.enabled %}checked{% endif %}> <b>2. Vertretungsplan (WebUntis URL)</b></label>
+      <div class="g"><div><input type="url" name="vplan_url" placeholder="https://..." value="{{cfg.vplan.url}}"></div><div><label>Sek.</label><input type="number" name="vplan_duration" min="1" value="{{cfg.vplan.duration}}"></div></div>
+    </div>
+    <div class="c"><label><input type="checkbox" name="events_enabled" {% if cfg.events.enabled %}checked{% endif %}> <b>3. Veranstaltungen (Kalender URL)</b></label>
+      <div class="g"><div><input type="url" name="events_url" placeholder="https://..." value="{{cfg.events.url}}"></div><div><label>Sek.</label><input type="number" name="events_duration" min="1" value="{{cfg.events.duration}}"></div></div>
+    </div>
+    <button class="btn" style="margin-bottom:1rem">Einstellungen speichern</button>
+  </form>
+  <div class="c"><b>4. News (0, 1, 2 oder beliebig viele PDFs / Bilder)</b>
+    <form method="post" action="/admin/news/upload" enctype="multipart/form-data" style="margin-top:.6rem">
+      <div class="g"><div><input type="file" name="news_file" accept=".pdf,.png,.jpg,.jpeg,.webp" required></div><div><label>Sek./Seite</label><input type="number" name="news_duration" min="1" value="10"></div></div>
+      <button class="btn" style="margin-top:.6rem">PDF / Bild hinzufügen</button>
+    </form>
+    {% for x in cfg.news %}<div class="ni">
+      {% for p in x.pages[:2] %}<img src="/media/pages/{{p}}">{% endfor %}
+      <div style="flex:1"><b>{{x.name}}</b><br><small>{{x.pages|length}} Seite(n)</small></div>
+      <form method="post" action="/admin/news/{{x.id}}/update" style="display:flex;gap:.4rem;align-items:center"><label style="margin:0"><input type="checkbox" name="enabled" {% if x.enabled %}checked{% endif %}> Aktiv</label><input type="number" name="duration" value="{{x.duration}}" min="1" style="width:65px"><button class="btn btn-g">OK</button></form>
+      <form method="post" action="/admin/news/{{x.id}}/move/up"><button class="btn btn-g">↑</button></form>
+      <form method="post" action="/admin/news/{{x.id}}/move/down"><button class="btn btn-g">↓</button></form>
+      <form method="post" action="/admin/news/{{x.id}}/delete"><button class="btn btn-r">✕</button></form>
+    </div>{% endfor %}
+  </div>
+</div></body></html>
+EOF
+
+# 3) Kiosk-Player (player.py)
+cat << 'EOF' > player.py
+#!/usr/bin/env python3
+import json, shutil, subprocess, sys, time
+from pathlib import Path
+import requests, websocket
+
+SERVER = sys.argv[1].rstrip("/") if len(sys.argv) > 1 and sys.argv[1].startswith("http") else "http://127.0.0.1:8080"
+WINDOW_MODE = "--window" in sys.argv
+PROFILE = Path("/tmp/infobildschirm-chrome-demo")
+CDP = "http://127.0.0.1:9222/json/list"
+
+def find_browser():
+    for name in ("chromium", "google-chrome-stable", "google-chrome", "brave", "vivaldi", "chromium-browser"):
+        p = shutil.which(name)
+        if p:
+            return p
+    raise RuntimeError("Kein Chromium/Chrome/Brave gefunden!")
+
+def start_browser():
+    subprocess.run(["pkill", "-f", str(PROFILE)], stderr=subprocess.DEVNULL)
+    time.sleep(0.5)
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        find_browser(),
+        "--noerrdialogs", "--disable-infobars", "--no-first-run",
+        "--disable-session-crashed-bubble", "--autoplay-policy=no-user-gesture-required",
+        "--password-store=basic", "--remote-debugging-port=9222", "--remote-allow-origins=*",
+        f"--user-data-dir={PROFILE}",
+        f"--app={SERVER}/view/empty" if WINDOW_MODE else "--kiosk",
+    ]
+    if not WINDOW_MODE:
+        cmd.append(f"{SERVER}/view/empty")
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(40):
+        try:
+            if any(t.get("type") == "page" for t in requests.get(CDP, timeout=1).json()):
+                return
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+def ensure():
+    try:
+        if any(t.get("type") == "page" for t in requests.get(CDP, timeout=2).json()):
+            return
+    except Exception:
+        pass
+    start_browser()
+
+def nav(url):
+    ensure()
+    page = next(t for t in requests.get(CDP, timeout=3).json() if t.get("type") == "page")
+    ws = websocket.create_connection(page["webSocketDebuggerUrl"], suppress_origin=True, timeout=5)
+    try:
+        ws.send(json.dumps({"id": 1, "method": "Page.navigate", "params": {"url": url}}))
+        ws.recv()
+    finally:
+        ws.close()
+
+def full_url(raw, typ):
+    if raw.startswith("/"):
+        sep = "&" if "?" in raw else "?"
+        return f"{SERVER}{raw}{sep}t={int(time.time())}" if typ == "intro" else f"{SERVER}{raw}"
+    return raw
+
+ensure()
+last, cur = {"version": -1, "items": []}, ""
+while True:
+    try:
+        last = requests.get(f"{SERVER}/api/playlist", timeout=4).json()
+    except Exception:
+        pass
+    items, ver = last.get("items", []), last.get("version", -1)
+    if not items:
+        e = f"{SERVER}/view/empty"
+        if cur != e:
+            nav(e); cur = e
+        time.sleep(2)
+        continue
+    restarted = False
+    for it in items:
+        t = full_url(it["url"], it["type"])
+        if not (len(items) == 1 and it["type"] == "web" and cur == t):
+            try:
+                nav(t); cur = t
+            except Exception:
+                ensure()
+        end = time.time() + max(1, int(it.get("duration", 10)))
+        while time.time() < end:
+            time.sleep(min(1.5, max(0.2, end - time.time())))
+            try:
+                chk = requests.get(f"{SERVER}/api/playlist", timeout=3).json()
+                if chk.get("version") != ver:
+                    last, restarted = chk, True
+                    break
+            except Exception:
+                pass
+        if restarted:
+            break
+EOF
+echo "==> FERTIG!"
