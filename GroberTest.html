@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Infobildschirm – Verwaltung</title>
+  <style>
+    :root{--bg:#f1f5f9;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--blue:#2563eb;--red:#dc2626;--green:#16a34a}
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:1.5rem}
+    .wrap{max-width:960px;margin:0 auto}
+    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:1.5rem}
+    h1{margin:0;font-size:1.6rem}
+    h2{margin:0 0 1rem;font-size:1.15rem;display:flex;align-items:center;gap:.5rem}
+    .badge{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:var(--blue);color:#fff;font-size:.85rem;font-weight:700}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.25rem;margin-bottom:1.25rem;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+    .grid{display:grid;grid-template-columns:1fr 130px;gap:.75rem;align-items:end}
+    @media(max-width:640px){.grid{grid-template-columns:1fr}}
+    label{display:block;font-size:.85rem;font-weight:600;color:var(--muted);margin-bottom:.3rem}
+    input[type=text],input[type=url],input[type=number],input[type=file]{width:100%;padding:.6rem .75rem;border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem}
+    .check{display:flex;align-items:center;gap:.5rem;margin-bottom:.75rem;font-weight:600;cursor:pointer}
+    .check input{width:18px;height:18px}
+    .btn{padding:.6rem 1.1rem;border:0;border-radius:8px;font-weight:600;cursor:pointer;font-size:.9rem;text-decoration:none;display:inline-block}
+    .btn-primary{background:var(--blue);color:#fff}
+    .btn-primary:hover{background:#1d4ed8}
+    .btn-danger{background:#fee2e2;color:var(--red)}
+    .btn-danger:hover{background:#fecaca}
+    .btn-ghost{background:#e2e8f0;color:var(--text)}
+    .flash{padding:.8rem 1rem;border-radius:8px;margin-bottom:1rem;font-weight:500}
+    .flash.ok{background:#dcfce7;color:#166534;border:1px solid #86efac}
+    .flash.error{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5}
+    .news-item{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;padding:.85rem;border:1px solid var(--border);border-radius:10px;margin-top:.75rem;background:#f8fafc}
+    .thumbs{display:flex;gap:.4rem;flex-wrap:wrap}
+    .thumbs img{height:64px;border-radius:4px;border:1px solid #cbd5e1;background:#000}
+    .news-meta{flex:1;min-width:200px}
+    .news-actions{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}
+    .flow{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;font-size:.9rem}
+    .pill{background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;padding:.35rem .7rem;border-radius:999px;font-weight:600}
+    .arrow{color:var(--muted);font-weight:700}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Infobildschirm – Verwaltung</h1>
+    <a class="btn btn-ghost" href="{{ url_for('logout') }}">Abmelden</a>
+  </header>
+
+  {% with msgs = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in msgs %}
+      <div class="flash {{ cat }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <!-- Aktuelle Schleife -->
+  <div class="card">
+    <h2>Aktuelle Abspielreihenfolge (Endlosschleife)</h2>
+    <div class="flow">
+      {% if playlist %}
+        {% for item in playlist %}
+          <span class="pill">{{ item.label }} ({{ item.duration }}s)</span>
+          {% if not loop.last %}<span class="arrow">→</span>{% endif %}
+        {% endfor %}
+      {% else %}
+        <span style="color:var(--muted)">Noch keine aktiven Inhalte konfiguriert.</span>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Bereiche 1, 2, 3 -->
+  <form method="post" action="{{ url_for('update_settings') }}" enctype="multipart/form-data">
+    <div class="card">
+      <h2><span class="badge">1</span> Intro (Video)</h2>
+      <label class="check">
+        <input type="checkbox" name="intro_enabled" {% if cfg.intro.enabled %}checked{% endif %}>
+        Intro aktivieren
+      </label>
+      <div class="grid">
+        <div>
+          <label>Neues Video hochladen (.mp4 / .webm)</label>
+          <input type="file" name="intro_file" accept=".mp4,.webm,.ogg,.mov">
+          {% if cfg.intro.filename %}
+            <div style="margin-top:.4rem;font-size:.85rem;color:var(--green)">
+              Aktuell aktiv: <strong>{{ cfg.intro.filename }}</strong>
+              <label style="display:inline;margin-left:1rem;color:var(--red);cursor:pointer">
+                <input type="checkbox" name="delete_intro" value="1"> Video entfernen
+              </label>
+            </div>
+          {% endif %}
+        </div>
+        <div>
+          <label>Dauer (Sek.)</label>
+          <input type="number" name="intro_duration" min="1" value="{{ cfg.intro.duration }}">
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="badge">2</span> Vertretungsplan (WebUntis URL)</h2>
+      <label class="check">
+        <input type="checkbox" name="vplan_enabled" {% if cfg.vplan.enabled %}checked{% endif %}>
+        Vertretungsplan anzeigen
+      </label>
+      <div class="grid">
+        <div>
+          <label>WebUntis Monitor-URL</label>
+          <input type="url" name="vplan_url" placeholder="https://..." value="{{ cfg.vplan.url }}">
+        </div>
+        <div>
+          <label>Dauer (Sek.)</label>
+          <input type="number" name="vplan_duration" min="1" value="{{ cfg.vplan.duration }}">
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="badge">3</span> Veranstaltungen (Kalender URL)</h2>
+      <label class="check">
+        <input type="checkbox" name="events_enabled" {% if cfg.events.enabled %}checked{% endif %}>
+        Veranstaltungen anzeigen
+      </label>
+      <div class="grid">
+        <div>
+          <label>Kalender-URL</label>
+          <input type="url" name="events_url" placeholder="https://..." value="{{ cfg.events.url }}">
+        </div>
+        <div>
+          <label>Dauer (Sek.)</label>
+          <input type="number" name="events_duration" min="1" value="{{ cfg.events.duration }}">
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-bottom:1.5rem">
+      <button type="submit" class="btn btn-primary">Einstellungen speichern</button>
+    </div>
+  </form>
+
+  <!-- Bereich 4: News / PDFs -->
+  <div class="card">
+    <h2><span class="badge">4</span> News (PDF-Seiten oder Bilder – 0, 1, 2 oder beliebig viele)</h2>
+    <form method="post" action="{{ url_for('upload_news') }}" enctype="multipart/form-data">
+      <div class="grid">
+        <div>
+          <label>Neue PDF-Datei (auch mehrseitig) oder Bild (.png/.jpg) hochladen</label>
+          <input type="file" name="news_file" accept=".pdf,.png,.jpg,.jpeg,.webp" required>
+        </div>
+        <div>
+          <label>Sek. pro Seite</label>
+          <input type="number" name="news_duration" min="1" value="15">
+        </div>
+      </div>
+      <div style="margin-top:.75rem">
+        <button type="submit" class="btn btn-primary">PDF / Bild hinzufügen</button>
+      </div>
+    </form>
+
+    {% if cfg.news %}
+      <hr style="border:0;border-top:1px solid var(--border);margin:1.25rem 0">
+      {% for item in cfg.news %}
+        <div class="news-item">
+          <div class="thumbs">
+            {% for p in item.pages[:3] %}
+              <img src="/media/pages/{{ p }}" alt="Vorschau">
+            {% endfor %}
+          </div>
+          <div class="news-meta">
+            <strong>{{ item.name }}</strong>
+            <div style="font-size:.85rem;color:var(--muted)">{{ item.pages|length }} Seite(n)</div>
+          </div>
+          <div class="news-actions">
+            <form method="post" action="{{ url_for('update_news', item_id=item.id) }}" style="display:flex;gap:.5rem;align-items:center">
+              <label style="margin:0;display:flex;align-items:center;gap:.3rem;cursor:pointer">
+                <input type="checkbox" name="enabled" {% if item.enabled %}checked{% endif %}> Aktiv
+              </label>
+              <input type="number" name="duration" min="1" value="{{ item.duration }}" style="width:70px;padding:.4rem">
+              <span style="font-size:.85rem;color:var(--muted)">Sek.</span>
+              <button class="btn btn-ghost" type="submit">OK</button>
+            </form>
+            <form method="post" action="{{ url_for('move_news', item_id=item.id, direction='up') }}">
+              <button class="btn btn-ghost" type="submit" title="Nach oben">↑</button>
+            </form>
+            <form method="post" action="{{ url_for('move_news', item_id=item.id, direction='down') }}">
+              <button class="btn btn-ghost" type="submit" title="Nach unten">↓</button>
+            </form>
+            <form method="post" action="{{ url_for('delete_news', item_id=item.id) }}" onsubmit="return confirm('Wirklich löschen?')">
+              <button class="btn btn-danger" type="submit">Löschen</button>
+            </form>
+          </div>
+        </div>
+      {% endfor %}
+    {% else %}
+      <p style="color:var(--muted);margin-top:1rem;font-size:.9rem">
+        Aktuell keine PDFs hochgeladen – der News-Bereich wird automatisch übersprungen.
+      </p>
+    {% endif %}
+  </div>
+</div>
+</body>
+</html>
